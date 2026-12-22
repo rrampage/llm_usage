@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -419,26 +420,60 @@ func walkJSONL(root string, since, until time.Time) ([]string, error) {
 // The callback borrows line until it returns. Long lines share a reusable
 // buffer and have no fixed size limit.
 func forEachLine(path string, fn func(line []byte, lineNo int) error) error {
+	reader := lineReader{long: &longLine{}}
+	return reader.each(path, fn)
+}
+
+type lineReader struct {
+	reader *bufio.Reader
+	long   *longLine
+}
+
+// Only oversized records need a second buffer. Share it across a worker
+// group so a multi-megabyte record does not leave a copy on every worker.
+type longLine struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (lr *lineReader) readLong(line []byte, n int, fn func([]byte, int) error) (readErr, callbackErr error) {
+	lr.long.mu.Lock()
+	defer lr.long.mu.Unlock()
+	buf := &lr.long.buf
+	buf.Reset()
+	for {
+		buf.Write(line)
+		line, readErr = lr.reader.ReadSlice('\n')
+		if readErr != bufio.ErrBufferFull {
+			break
+		}
+	}
+	buf.Write(line)
+	if line = bytes.TrimSpace(buf.Bytes()); len(line) > 0 {
+		callbackErr = fn(line, n)
+	}
+	return
+}
+
+func (lr *lineReader) each(path string, fn func([]byte, int) error) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	r := bufio.NewReaderSize(f, 128*1024)
-	var scratch []byte
+	if lr.reader == nil {
+		lr.reader = bufio.NewReaderSize(f, 128*1024)
+	} else {
+		lr.reader.Reset(f)
+	}
 	for n := 1; ; n++ {
-		line, readErr := r.ReadSlice('\n')
+		line, readErr := lr.reader.ReadSlice('\n')
 		if readErr == bufio.ErrBufferFull {
-			scratch = scratch[:0]
-			for readErr == bufio.ErrBufferFull {
-				scratch = append(scratch, line...)
-				line, readErr = r.ReadSlice('\n')
+			readErr, err = lr.readLong(line, n, fn)
+			if err != nil {
+				return err
 			}
-			line = append(scratch, line...)
-			scratch = line
-		}
-		line = bytes.TrimSpace(line)
-		if len(line) > 0 {
+		} else if line = bytes.TrimSpace(line); len(line) > 0 {
 			if err := fn(line, n); err != nil {
 				return err
 			}

@@ -90,13 +90,15 @@ func (u *flexUint64) UnmarshalJSON(b []byte) error {
 		*u = flexUint64(n)
 		return nil
 	}
+	// UnmarshalJSON receives a validated token. Integer token counts
+	// need no second JSON decode or intermediate json.Number.
+	if v, err := strconv.ParseUint(string(b), 10, 64); err == nil {
+		*u = flexUint64(v)
+		return nil
+	}
 	var n json.Number
 	if err := json.Unmarshal(b, &n); err != nil {
 		return err
-	}
-	if v, err := strconv.ParseUint(n.String(), 10, 64); err == nil {
-		*u = flexUint64(v)
-		return nil
 	}
 	f, err := strconv.ParseFloat(n.String(), 64)
 	if err != nil || f < 0 || f > math.MaxUint64 {

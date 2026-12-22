@@ -1,11 +1,9 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
-	"sync"
 	"time"
 )
 
@@ -129,16 +127,17 @@ type codexPendingEvent struct {
 	replaySkipStats bool
 }
 
-type codexFileJob struct {
-	index int
-	ref   codexFileRef
+type codexFileResult struct {
+	pending        []codexPendingEvent
+	replayBoundary bool
+	stats          ParseStats
+	err            error
 }
 
-type codexFileResult struct {
-	index  int
-	events []Event
-	stats  ParseStats
-	err    error
+type codexEventKey struct {
+	session, model                              string
+	timestamp                                   int64
+	input, output, cacheRead, cacheWrite, total uint64
 }
 
 func (codexHarness) Load(ctx *LoadContext, roots []string, emit func(Event) error) error {
@@ -147,7 +146,7 @@ func (codexHarness) Load(ctx *LoadContext, roots []string, emit func(Event) erro
 
 func loadCodexFiles(ctx *LoadContext, roots []string, emit func(Event) error) error {
 	stats := ctx.stat("codex")
-	seen := map[string]struct{}{}
+	seen := map[codexEventKey]struct{}{}
 	var refs []codexFileRef
 	for _, root := range roots {
 		files, err := discoverCodex(root, ctx.Since, ctx.Until)
@@ -157,71 +156,20 @@ func loadCodexFiles(ctx *LoadContext, roots []string, emit func(Event) error) er
 		refs = append(refs, files...)
 	}
 	stats.Files += len(refs)
-	if len(refs) == 0 {
-		return nil
-	}
-
-	workerCount := min(codexParseWorkers, len(refs))
-	jobs := make(chan codexFileJob)
-	results := make(chan codexFileResult, len(refs))
-	var workers sync.WaitGroup
-	workers.Add(workerCount)
-	for i := 0; i < workerCount; i++ {
-		go func() {
-			defer workers.Done()
-			for job := range jobs {
-				fileCtx := &LoadContext{
-					Strict:  ctx.Strict,
-					Verbose: ctx.Verbose,
-					Report:  ctx.Report,
-					Since:   ctx.Since,
-					Until:   ctx.Until,
-					Stats:   map[string]*ParseStats{},
-				}
-				events := make([]Event, 0)
-				err := loadCodexFile(fileCtx, job.ref.path, job.ref.root, func(e Event) error {
-					events = append(events, e)
-					return nil
-				})
-				results <- codexFileResult{
-					index:  job.index,
-					events: events,
-					stats:  *fileCtx.stat("codex"),
-					err:    err,
-				}
-			}
-		}()
-	}
-	for i, ref := range refs {
-		jobs <- codexFileJob{index: i, ref: ref}
-	}
-	close(jobs)
-	workers.Wait()
-	close(results)
-
-	parsed := make([]codexFileResult, len(refs))
-	for result := range results {
-		parsed[result.index] = result
-	}
-	for _, result := range parsed {
-		mergeCodexStats(stats, result.stats)
-		if result.err != nil {
-			return result.err
-		}
-		for _, e := range result.events {
-			key := fmt.Sprintf("%s\x00%d\x00%s\x00%d\x00%d\x00%d\x00%d\x00%d", e.Session, e.Timestamp.UnixNano(), e.Model, e.Input, e.Output, e.CacheRead, e.CacheWrite, e.Total)
+	return parseFiles(len(refs), codexParseWorkers, func(reader *lineReader, i int) codexFileResult {
+		return parseCodexFile(ctx, reader, refs[i].path)
+	}, func(_ int, result codexFileResult) error {
+		return result.emit(stats, func(e Event) error {
+			key := codexEventKey{e.Session, e.Model, e.Timestamp.UnixNano(), e.Input, e.Output, e.CacheRead, e.CacheWrite, e.Total}
 			if _, dup := seen[key]; dup {
 				stats.Deduplicated++
-				continue
+				return nil
 			}
 			seen[key] = struct{}{}
 			stats.Emitted++
-			if err := emit(e); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+			return emit(e)
+		})
+	})
 }
 
 func mergeCodexStats(dst *ParseStats, src ParseStats) {
@@ -283,19 +231,27 @@ func discoverCodex(root string, since, until time.Time) ([]codexFileRef, error) 
 }
 
 func loadCodexFile(ctx *LoadContext, path, root string, emit func(Event) error) error {
-	stats := ctx.stat("codex")
+	result := parseCodexFile(ctx, &lineReader{long: &longLine{}}, path)
+	return result.emit(ctx.stat("codex"), emit)
+}
+
+func parseCodexFile(ctx *LoadContext, reader *lineReader, path string) codexFileResult {
+	var result codexFileResult
+	fileCtx := *ctx
+	fileCtx.Stats = map[string]*ParseStats{"codex": &result.stats}
 	session := derivedSession(path)
 	project := ""
 	currentModel := ""
-	var previous *normalizedUsage
+	var scratch codexScratch
+	var previous normalizedUsage
+	var havePrevious bool
 	hasTask, hasTrigger := false, false
-	pending := make([]codexPendingEvent, 0)
 
-	if err := forEachLine(path, func(line []byte, lineNo int) error {
-		stats.Lines++
-		row, err := parseCodexLineTokenizer(line)
+	result.err = reader.each(path, func(line []byte, lineNo int) error {
+		result.stats.Lines++
+		row, err := scratch.parse(line)
 		if err != nil {
-			return reportMalformed(ctx, "codex", path, lineNo, err)
+			return reportMalformed(&fileCtx, "codex", path, lineNo, err)
 		}
 
 		taskStarted := false
@@ -331,21 +287,21 @@ func loadCodexFile(ctx *LoadContext, path, root string, emit func(Event) error) 
 				var have bool
 				if info.TotalTokenUsage != nil {
 					cur := info.TotalTokenUsage.normalized()
-					if previous == nil {
+					if !havePrevious {
 						if info.LastTokenUsage != nil {
 							delta = info.LastTokenUsage.normalized()
 						} else {
 							delta = cur
 						}
 					} else {
-						delta = usageDelta(cur, *previous)
-						if delta.Total == 0 && !usageEqual(cur, *previous) && info.LastTokenUsage != nil {
+						delta = usageDelta(cur, previous)
+						if delta.Total == 0 && !usageEqual(cur, previous) && info.LastTokenUsage != nil {
 							// Counter reset / incompatible schema change: use the explicit
 							// per-turn value rather than dropping a real request.
 							delta = info.LastTokenUsage.normalized()
 						}
 					}
-					previous = &cur
+					previous, havePrevious = cur, true
 					have = delta.Total > 0 || delta.Input > 0 || delta.Output > 0
 				} else if info.LastTokenUsage != nil {
 					delta = info.LastTokenUsage.normalized()
@@ -355,7 +311,7 @@ func loadCodexFile(ctx *LoadContext, path, root string, emit func(Event) error) 
 					return nil
 				}
 				t, ok := parseTimestamp(row.Timestamp)
-				pending = append(pending, codexPendingEvent{event: Event{
+				result.pending = append(result.pending, codexPendingEvent{event: Event{
 					Harness: "codex", Session: session, Project: project, Model: model, Timestamp: t,
 					Input: delta.Input, Output: delta.Output, CacheRead: delta.CacheRead,
 					CacheWrite: delta.CacheWrite, Reasoning: delta.Reasoning, Total: delta.Total,
@@ -379,19 +335,26 @@ func loadCodexFile(ctx *LoadContext, path, root string, emit func(Event) error) 
 		if model == "" {
 			model = currentModel
 		}
-		pending = append(pending, codexPendingEvent{event: Event{
+		result.pending = append(result.pending, codexPendingEvent{event: Event{
 			Harness: "codex", Session: session, Project: project, Model: model, Timestamp: t,
 			Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite,
 			Reasoning: u.Reasoning, Total: u.Total, InputIncludesCache: true,
 		}, valid: ok, skipOnReplay: taskStarted, replaySkipStats: false})
 		return nil
-	}); err != nil {
-		return err
-	}
+	})
+	result.replayBoundary = hasTask && hasTrigger
+	return result
+}
 
-	replayBoundary := hasTask && hasTrigger
-	for _, pendingEvent := range pending {
-		if pendingEvent.skipOnReplay && replayBoundary {
+// Keep a single copy until the replay boundary is known, then emit directly
+// into the ordered deduplication pass.
+func (result codexFileResult) emit(stats *ParseStats, emit func(Event) error) error {
+	mergeCodexStats(stats, result.stats)
+	if result.err != nil {
+		return result.err
+	}
+	for _, pendingEvent := range result.pending {
+		if pendingEvent.skipOnReplay && result.replayBoundary {
 			if pendingEvent.replaySkipStats {
 				stats.ReplaySkipped++
 			}

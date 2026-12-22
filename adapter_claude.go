@@ -5,11 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
-	"slices"
 	"strings"
-	"sync"
-	"time"
 )
 
 type claudeHarness struct{}
@@ -73,7 +69,7 @@ type claudeCandidate struct {
 	messageID string
 	requestID string
 	sidechain bool
-	timestamp time.Time
+	next      *claudeCandidate
 }
 
 func (claudeHarness) Load(ctx *LoadContext, roots []string, emit func(Event) error) error {
@@ -83,55 +79,45 @@ func (claudeHarness) Load(ctx *LoadContext, roots []string, emit func(Event) err
 	// replace it when a later candidate has a larger usage total. This mirrors
 	// the important behavior of current ccusage rather than naively summing
 	// every usage-bearing JSONL line.
-	var deduped []claudeCandidate
-	exactIndexes := map[string][]int{}
-	messageIndexes := map[string][]int{}
-
-	push := func(c claudeCandidate) {
+	var deduped []*claudeCandidate
+	type messageKey struct{ session, id string }
+	first := make(map[messageKey]*claudeCandidate)
+	push := func(c *claudeCandidate) {
 		if c.messageID == "" {
 			deduped = append(deduped, c)
 			return
 		}
-		exact := claudeLogicalKey(c.event.Session, c.messageID, c.requestID)
-		var existing = -1
-		for _, i := range exactIndexes[exact] {
-			e := deduped[i]
-			if e.messageID == c.messageID && e.requestID == c.requestID && e.event.Session == c.event.Session {
-				existing = i
+		// Usually a message has just one request. Keep the rare alternatives
+		// in insertion order so an exact request always beats a replay match.
+		key := messageKey{c.event.Session, c.messageID}
+		var match, last *claudeCandidate
+		for e := first[key]; e != nil; e = e.next {
+			last = e
+			if e.requestID == c.requestID {
+				match = e
 				break
 			}
-		}
-		if existing < 0 {
-			// /btw sidechain logs can replay a parent message using a new
-			// requestId. Current ccusage only applies this weaker match when
-			// timestamps agree and at least one copy is marked sidechain.
-			msgKey := c.event.Session + "\x00" + c.messageID
-			for _, i := range messageIndexes[msgKey] {
-				e := deduped[i]
-				if e.timestamp.Equal(c.timestamp) && (c.sidechain || e.sidechain) {
-					existing = i
-					break
-				}
+			if match == nil && (c.sidechain || e.sidechain) && e.event.Timestamp.Equal(c.event.Timestamp) {
+				match = e
 			}
 		}
-		if existing >= 0 {
+		if match != nil {
 			stats.Deduplicated++
-			if c.sidechain || deduped[existing].sidechain {
+			if c.sidechain || match.sidechain {
 				stats.ReplaySkipped++
 			}
-			if shouldReplaceClaude(c, deduped[existing]) {
-				deduped[existing] = c
-				exactIndexes[exact] = appendUniqueInt(exactIndexes[exact], existing)
-				msgKey := c.event.Session + "\x00" + c.messageID
-				messageIndexes[msgKey] = appendUniqueInt(messageIndexes[msgKey], existing)
+			if shouldReplaceClaude(*c, *match) {
+				c.next = match.next
+				*match = *c
 			}
 			return
 		}
-		idx := len(deduped)
+		if last == nil {
+			first[key] = c
+		} else {
+			last.next = c
+		}
 		deduped = append(deduped, c)
-		exactIndexes[exact] = append(exactIndexes[exact], idx)
-		msgKey := c.event.Session + "\x00" + c.messageID
-		messageIndexes[msgKey] = append(messageIndexes[msgKey], idx)
 	}
 
 	for _, root := range roots {
@@ -139,11 +125,8 @@ func (claudeHarness) Load(ctx *LoadContext, roots []string, emit func(Event) err
 		if err != nil {
 			return err
 		}
-		// Bound the amount of pending work even for very large histories.
-		for batch := range slices.Chunk(files, 64) {
-			if err := loadClaudeBatch(ctx, root, batch, push); err != nil {
-				return err
-			}
+		if err := loadClaudeBatch(ctx, root, files, push); err != nil {
+			return err
 		}
 	}
 
@@ -163,32 +146,18 @@ type claudeDiagnostic struct {
 
 type claudeFileResult struct {
 	stats       ParseStats
-	candidates  []claudeCandidate
+	candidates  []*claudeCandidate
 	diagnostics []claudeDiagnostic
 	err         error
 }
 
-func loadClaudeBatch(ctx *LoadContext, root string, files []string, push func(claudeCandidate)) error {
-	results := make([]claudeFileResult, len(files))
-	jobs := make(chan int, len(files))
-	for i := range files {
-		jobs <- i
-	}
-	close(jobs)
-	var workers sync.WaitGroup
-	for range min(len(files), runtime.GOMAXPROCS(0), 8) {
-		workers.Go(func() {
-			for i := range jobs {
-				parseClaudeFile(ctx, root, files[i], &results[i])
-			}
-		})
-	}
-	workers.Wait()
-
-	// Merge in discovery order. Equal totals keep the first snapshot,
-	// and malformed-line diagnostics must also follow the original order.
+func loadClaudeBatch(ctx *LoadContext, root string, files []string, push func(*claudeCandidate)) error {
 	stats := ctx.stat("claude")
-	for i, r := range results {
+	return parseFiles(len(files), 8, func(reader *lineReader, i int) claudeFileResult {
+		var result claudeFileResult
+		parseClaudeFile(ctx, reader, root, files[i], &result)
+		return result
+	}, func(i int, r claudeFileResult) error {
 		stats.Files++
 		stats.Lines += r.stats.Lines
 		stats.Skipped += r.stats.Skipped
@@ -201,17 +170,14 @@ func loadClaudeBatch(ctx *LoadContext, root string, files []string, push func(cl
 			}
 		}
 		stats.Malformed += r.stats.Malformed - len(r.diagnostics)
-		if r.err != nil {
-			return r.err
-		}
-	}
-	return nil
+		return r.err
+	})
 }
 
-func parseClaudeFile(ctx *LoadContext, root, path string, result *claudeFileResult) {
+func parseClaudeFile(ctx *LoadContext, reader *lineReader, root, path string, result *claudeFileResult) {
 	projectFromPath := claudeProject(root, path)
 	var scratch []byte
-	result.err = forEachLine(path, func(line []byte, lineNo int) error {
+	result.err = reader.each(path, func(line []byte, lineNo int) error {
 		result.stats.Lines++
 		if !bytes.Contains(line, []byte(`"usage"`)) || !bytes.Contains(line, []byte(`"message"`)) {
 			return nil
@@ -257,7 +223,7 @@ func parseClaudeFile(ctx *LoadContext, root, path string, result *claudeFileResu
 			e.Cost, e.CostKnown = float64(*row.CostUSD), true
 		}
 		if e.Total > 0 {
-			result.candidates = append(result.candidates, claudeCandidate{event: e, messageID: row.Message.ID, requestID: row.RequestID, sidechain: row.IsSidechain, timestamp: t})
+			result.candidates = append(result.candidates, &claudeCandidate{event: e, messageID: row.Message.ID, requestID: row.RequestID, sidechain: row.IsSidechain})
 		}
 
 		// Advisor iterations are separate billable model calls. Give each
@@ -280,14 +246,10 @@ func parseClaudeFile(ctx *LoadContext, root, path string, result *claudeFileResu
 			if msgID != "" {
 				msgID = fmt.Sprintf("%s:advisor:%d", msgID, i)
 			}
-			result.candidates = append(result.candidates, claudeCandidate{event: a, messageID: msgID, requestID: row.RequestID, sidechain: row.IsSidechain, timestamp: t})
+			result.candidates = append(result.candidates, &claudeCandidate{event: a, messageID: msgID, requestID: row.RequestID, sidechain: row.IsSidechain})
 		}
 		return nil
 	})
-}
-
-func claudeLogicalKey(session, messageID, requestID string) string {
-	return session + "\x00" + messageID + "\x00" + requestID
 }
 
 func shouldReplaceClaude(candidate, existing claudeCandidate) bool {
@@ -298,15 +260,6 @@ func shouldReplaceClaude(candidate, existing claudeCandidate) bool {
 		return candidate.event.Total > existing.event.Total
 	}
 	return false
-}
-
-func appendUniqueInt(xs []int, v int) []int {
-	for _, x := range xs {
-		if x == v {
-			return xs
-		}
-	}
-	return append(xs, v)
 }
 
 func claudeProject(root, path string) string {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -137,5 +138,46 @@ func TestStringScanAcrossWordBoundaries(t *testing.T) {
 				t.Fatalf("string %q: got valid=%v, want %v", raw, got, want)
 			}
 		}
+	}
+}
+
+func TestCodexScratchReset(t *testing.T) {
+	var scratch codexScratch
+	for _, input := range []string{
+		`{"type":"event_msg","payload":{"type":"token_count","info":{"model":"first","last_token_usage":{"input_tokens":9},"total_token_usage":{"output_tokens":8}}}}`,
+		`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"output_tokens":3}}}}`,
+	} {
+		row, err := scratch.parse([]byte(input))
+		var want codexLine
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(input), &want); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(row, want) {
+			t.Errorf("parsing %s with reused storage changed the record", input)
+		}
+	}
+}
+
+func TestCodexLongLinesAndOrderedDedup(t *testing.T) {
+	root := t.TempDir()
+	padding := strings.Repeat("x", 150*1024)
+	for i := range 45 {
+		meta := fmt.Sprintf(`{"type":"session_meta","payload":{"id":"session-%02d","padding":"%s"}}`, i/2, padding)
+		writeCodexFile(t, filepath.Join(root, fmt.Sprintf("%02d.jsonl", i)), meta, codexTestTokenLine("2026-08-01T00:00:00Z", 10, 2, 12))
+	}
+	ctx := &LoadContext{Stats: map[string]*ParseStats{}}
+	count := 0
+	err := loadCodexFiles(ctx, []string{root}, func(e Event) error {
+		if want := fmt.Sprintf("session-%02d", count); e.Session != want {
+			t.Fatalf("got %s, want %s", e.Session, want)
+		}
+		count++
+		return nil
+	})
+	if err != nil || count != 23 || ctx.stat("codex").Deduplicated != 22 {
+		t.Fatalf("stats %+v, error %v", ctx.stat("codex"), err)
 	}
 }

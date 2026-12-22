@@ -17,10 +17,20 @@ type codexJSONScanner struct {
 	data               []byte
 	pos                int
 	allowTrailingComma bool
+	scratch            *codexScratch
 }
 
-func parseCodexLineTokenizer(line []byte) (codexLine, error) {
-	scanner := codexJSONScanner{data: line, allowTrailingComma: true}
+// A file parser consumes one row before reading the next. Reuse storage
+// for the optional objects that occur on almost every rollout record.
+type codexScratch struct {
+	payload     codexPayload
+	info        codexInfo
+	last, total rawUsage
+}
+
+// Pointers in the returned row are valid until the next call to parse.
+func (scratch *codexScratch) parse(line []byte) (codexLine, error) {
+	scanner := codexJSONScanner{data: line, allowTrailingComma: true, scratch: scratch}
 	var row codexLine
 
 	scanner.skipSpace()
@@ -86,7 +96,7 @@ func (s *codexJSONScanner) parseLineObject(row *codexLine) error {
 				err = s.parsePayload(&payload, 0)
 			}
 		case jsonKeyEquals(key, "usage"):
-			row.Usage, err = s.parseRawUsage(0)
+			row.Usage, err = s.parseRawUsage(0, new(rawUsage))
 		case jsonKeyEquals(key, "data"):
 			if s.consumeLiteral("null") {
 				data = codexResult{}
@@ -128,16 +138,20 @@ func (s *codexJSONScanner) parseLineObject(row *codexLine) error {
 	}
 
 	if payloadPresent && codexPayloadUseful(row.Type, payload) {
-		row.Payload = &payload
+		s.scratch.payload = payload
+		row.Payload = &s.scratch.payload
 	}
 	if dataPresent && data.Usage != nil {
-		row.Data = &data
+		value := data
+		row.Data = &value
 	}
 	if resultPresent && result.Usage != nil {
-		row.Result = &result
+		value := result
+		row.Result = &value
 	}
 	if responsePresent && response.Usage != nil {
-		row.Response = &response
+		value := response
+		row.Response = &value
 	}
 	return nil
 }
@@ -206,7 +220,8 @@ func (s *codexJSONScanner) parseInfo(depth int) (*codexInfo, error) {
 	if err := s.expect('{'); err != nil {
 		return nil, err
 	}
-	info := &codexInfo{}
+	info := &s.scratch.info
+	*info = codexInfo{}
 	for {
 		s.skipSpace()
 		if s.consume('}') {
@@ -222,9 +237,9 @@ func (s *codexJSONScanner) parseInfo(depth int) (*codexInfo, error) {
 
 		switch {
 		case jsonKeyEquals(key, "last_token_usage"):
-			info.LastTokenUsage, err = s.parseRawUsage(depth + 1)
+			info.LastTokenUsage, err = s.parseRawUsage(depth+1, &s.scratch.last)
 		case jsonKeyEquals(key, "total_token_usage"):
-			info.TotalTokenUsage, err = s.parseRawUsage(depth + 1)
+			info.TotalTokenUsage, err = s.parseRawUsage(depth+1, &s.scratch.total)
 		case jsonKeyEquals(key, "model"):
 			info.Model, err = s.readStringValue()
 		case jsonKeyEquals(key, "model_name"):
@@ -274,7 +289,7 @@ func (s *codexJSONScanner) parseResult(result *codexResult, depth int) error {
 		case jsonKeyEquals(key, "createdAt"):
 			result.CreatedAtCamel, err = s.readStringValue()
 		case jsonKeyEquals(key, "usage"):
-			result.Usage, err = s.parseRawUsage(depth + 1)
+			result.Usage, err = s.parseRawUsage(depth+1, new(rawUsage))
 		case jsonKeyEquals(key, "model"):
 			result.Model, err = s.readStringValue()
 		case jsonKeyEquals(key, "model_name"):
@@ -296,7 +311,7 @@ func (s *codexJSONScanner) parseResult(result *codexResult, depth int) error {
 	}
 }
 
-func (s *codexJSONScanner) parseRawUsage(depth int) (*rawUsage, error) {
+func (s *codexJSONScanner) parseRawUsage(depth int, usage *rawUsage) (*rawUsage, error) {
 	if s.consumeLiteral("null") {
 		return nil, nil
 	}
@@ -306,7 +321,7 @@ func (s *codexJSONScanner) parseRawUsage(depth int) (*rawUsage, error) {
 	if err := s.expect('{'); err != nil {
 		return nil, err
 	}
-	usage := &rawUsage{}
+	*usage = rawUsage{}
 	for {
 		s.skipSpace()
 		if s.consume('}') {

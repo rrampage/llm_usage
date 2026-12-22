@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -61,5 +62,29 @@ func TestClaudeOrderedMerge(t *testing.T) {
 	err = (claudeHarness{}).Load(ctx, []string{root}, func(Event) error { t.Fatal("unexpected emit"); return nil })
 	if err == nil || !strings.Contains(err.Error(), "a.jsonl:2:") {
 		t.Fatalf("first error = %v", err)
+	}
+}
+
+func TestClaudeExactMatchBeforeSidechain(t *testing.T) {
+	// A replacement of the first request must preserve the second request.
+	// The final parent matches the first by time and the second by request ID.
+	root := t.TempDir()
+	var lines []string
+	for _, item := range []struct {
+		request   string
+		second    int
+		tokens    int
+		sidechain bool
+	}{{"a", 0, 1, true}, {"b", 1, 2, true}, {"a", 0, 3, true}, {"b", 0, 5, false}} {
+		lines = append(lines, fmt.Sprintf(`{"timestamp":"2026-01-01T00:00:%02dZ","sessionId":"s","requestId":%q,"isSidechain":%t,"message":{"id":"m","usage":{"input_tokens":%d}}}`, item.second, item.request, item.sidechain, item.tokens))
+	}
+	if err := os.WriteFile(filepath.Join(root, "records.jsonl"), []byte(strings.Join(lines, "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := &LoadContext{Stats: map[string]*ParseStats{}}
+	var got []uint64
+	err := (claudeHarness{}).Load(ctx, []string{root}, func(e Event) error { got = append(got, e.Total); return nil })
+	if err != nil || !reflect.DeepEqual(got, []uint64{3, 5}) || ctx.stat("claude").Deduplicated != 2 {
+		t.Fatalf("got %v, stats %+v, error %v", got, ctx.stat("claude"), err)
 	}
 }

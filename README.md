@@ -79,3 +79,17 @@ llm_usage --all           # disable the default 3-month cutoff for daily reports
 llm_usage --json
 llm_usage daily --path opencode=/tmp/opencode --path crush=/src/project/.crush
 ```
+
+## Running with limited memory
+
+Claude and Codex limit file parsing workers to the available Go parallelism.
+On a small machine you can reduce parallelism and set a soft memory limit
+for the Go runtime for a single report.
+
+```sh
+GOMAXPROCS=2 GOMEMLIMIT=20MiB llm_usage
+```
+
+Peak process memory can exceed this limit. Large records and long histories
+need space for line buffers and deduplication. A lower limit can also cause
+more frequent garbage collection.
