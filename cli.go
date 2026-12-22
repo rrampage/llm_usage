@@ -15,7 +15,7 @@ import (
 )
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := runCLI(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -416,6 +416,8 @@ func walkJSONL(root string, since, until time.Time) ([]string, error) {
 	return files, err
 }
 
+// The callback borrows line until it returns. Long lines share a reusable
+// buffer and have no fixed size limit.
 func forEachLine(path string, fn func(line []byte, lineNo int) error) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -423,8 +425,18 @@ func forEachLine(path string, fn func(line []byte, lineNo int) error) error {
 	}
 	defer f.Close()
 	r := bufio.NewReaderSize(f, 128*1024)
+	var scratch []byte
 	for n := 1; ; n++ {
-		line, readErr := r.ReadBytes('\n')
+		line, readErr := r.ReadSlice('\n')
+		if readErr == bufio.ErrBufferFull {
+			scratch = scratch[:0]
+			for readErr == bufio.ErrBufferFull {
+				scratch = append(scratch, line...)
+				line, readErr = r.ReadSlice('\n')
+			}
+			line = append(scratch, line...)
+			scratch = line
+		}
 		line = bytes.TrimSpace(line)
 		if len(line) > 0 {
 			if err := fn(line, n); err != nil {
@@ -440,13 +452,15 @@ func forEachLine(path string, fn func(line []byte, lineNo int) error) error {
 	}
 }
 
+const maxMalformedDiagnostics = 8
+
 func reportMalformed(ctx *LoadContext, harness, path string, lineNo int, err error) error {
 	s := ctx.stat(harness)
 	s.Malformed++
 	if ctx.Strict {
 		return fmt.Errorf("%s:%d: malformed JSON: %w", path, lineNo, err)
 	}
-	if ctx.Verbose && s.Malformed <= 8 {
+	if ctx.Verbose && s.Malformed <= maxMalformedDiagnostics {
 		fmt.Fprintf(os.Stderr, "%s: skip malformed %s:%d: %v\n", harness, path, lineNo, err)
 	}
 	return nil

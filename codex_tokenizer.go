@@ -1,23 +1,26 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 )
 
 const maxCodexJSONDepth = 10000
 
-// codexJSONScanner is deliberately narrower than encoding/json. It validates
-// JSON syntax, but only materializes fields that the Codex adapter consumes.
+// The Claude and Codex adapters share the low-level JSON scanner.
+// Codex historically accepts trailing commas in skipped objects and arrays.
 type codexJSONScanner struct {
-	data []byte
-	pos  int
+	data               []byte
+	pos                int
+	allowTrailingComma bool
 }
 
 func parseCodexLineTokenizer(line []byte) (codexLine, error) {
-	scanner := codexJSONScanner{data: line}
+	scanner := codexJSONScanner{data: line, allowTrailingComma: true}
 	var row codexLine
 
 	scanner.skipSpace()
@@ -493,9 +496,9 @@ func (s *codexJSONScanner) skipObject(depth int) error {
 	if err := s.expect('{'); err != nil {
 		return err
 	}
-	for {
+	for first := true; ; first = false {
 		s.skipSpace()
-		if s.consume('}') {
+		if (first || s.allowTrailingComma) && s.consume('}') {
 			return nil
 		}
 		if _, err := s.readStringRaw(); err != nil {
@@ -524,9 +527,9 @@ func (s *codexJSONScanner) skipArray(depth int) error {
 	if err := s.expect('['); err != nil {
 		return err
 	}
-	for {
+	for first := true; ; first = false {
 		s.skipSpace()
-		if s.consume(']') {
+		if (first || s.allowTrailingComma) && s.consume(']') {
 			return nil
 		}
 		if err := s.skipValue(depth + 1); err != nil {
@@ -554,6 +557,18 @@ func (s *codexJSONScanner) readStringValue() (string, error) {
 	return value, nil
 }
 
+// stringSpecials marks control bytes, quotes and backslashes in a
+// little-endian word. A subtraction can borrow into the next byte, so
+// only the first set high bit is significant.
+func stringSpecials(word uint64) uint64 {
+	const ones = 0x0101010101010101
+	quotes := word ^ ('"' * ones)
+	slashes := word ^ ('\\' * ones)
+	return ((word-0x20*ones)&^word |
+		(quotes-ones)&^quotes |
+		(slashes-ones)&^slashes) & (0x80 * ones)
+}
+
 func (s *codexJSONScanner) readStringRaw() ([]byte, error) {
 	s.skipSpace()
 	if s.peek() != '"' {
@@ -562,7 +577,20 @@ func (s *codexJSONScanner) readStringRaw() ([]byte, error) {
 	start := s.pos
 	s.pos++
 	for s.pos < len(s.data) {
-		c := s.data[s.pos]
+		rest := s.data[s.pos:]
+		for len(rest) >= 8 {
+			mask := stringSpecials(binary.LittleEndian.Uint64(rest))
+			if mask != 0 {
+				rest = rest[bits.TrailingZeros64(mask)/8:]
+				break
+			}
+			rest = rest[8:]
+		}
+		s.pos = len(s.data) - len(rest)
+		if len(rest) == 0 {
+			break
+		}
+		c := rest[0]
 		switch {
 		case c == '"':
 			s.pos++

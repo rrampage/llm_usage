@@ -36,6 +36,24 @@ go install github.com/rrampage/llm_usage@v0.1.0
 ```
 
 
+## Profiling
+
+Run `make profile` to build `llm_usage-profile` with the `profile` build tag.
+The regular build ignores both profiling variables. Set either or both to
+fresh file paths. Existing files are never overwritten.
+
+```sh
+make profile
+LLM_USAGE_CPUPROFILE=run-cpu.pprof LLM_USAGE_ALLOCPROFILE=run-alloc.pprof ./llm_usage-profile
+go tool pprof -top -cum ./llm_usage-profile run-cpu.pprof
+go tool pprof -top -alloc_space ./llm_usage-profile run-alloc.pprof
+```
+
+Append `--harness claude` or `--harness codex` to the report command to
+isolate one parser. CPU samples include parallel workers, so their total
+can exceed elapsed time. The allocation profile estimates cumulative bytes
+allocated over the run, including memory already freed.
+
 ## Usage
 
 ```sh

@@ -8,13 +8,15 @@ VERSION ?= dev
 TAG := v$(VERSION)
 LDFLAGS := -X main.version=$(VERSION)
 
-.PHONY: test build release
+.PHONY: test build profile release
 
 test:
 	CGO_ENABLED=0 $(GO) test ./...
 
-build:
-	CGO_ENABLED=0 $(GO) build \
+profile: BINARY := $(BINARY)-profile
+profile: GO_TAGS := -tags profile
+build profile:
+	CGO_ENABLED=0 $(GO) build $(GO_TAGS) \
 	-trimpath \
 	-ldflags "$(LDFLAGS)" \
 	-o "$(BINARY)" \

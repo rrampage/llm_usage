@@ -5,3 +5,5 @@
 *.sqlite
 *.sqlite3
 *.tmp
+/llm_usage-profile
+*.pprof

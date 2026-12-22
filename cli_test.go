@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -231,5 +232,25 @@ func TestWalkJSONLPruning(t *testing.T) {
 	}
 	if len(allFiles) != 2 {
 		t.Fatalf("got %d files, want 2", len(allFiles))
+	}
+}
+
+func TestForEachLineBufferBoundaries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lines.jsonl")
+	const size = 128 * 1024
+	lines := []string{strings.Repeat("a", size-1), strings.Repeat("b", 2*size), "  ", " short\r", strings.Repeat("c", 3*size+1)}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var seen []int
+	err := forEachLine(path, func(line []byte, n int) error {
+		if n > len(lines) || string(line) != strings.TrimSpace(lines[n-1]) {
+			t.Fatalf("unexpected content on line %d (length %d)", n, len(line))
+		}
+		seen = append(seen, n)
+		return nil
+	})
+	if err != nil || !slices.Equal(seen, []int{1, 2, 4, 5}) {
+		t.Fatalf("lines %v, error %v", seen, err)
 	}
 }

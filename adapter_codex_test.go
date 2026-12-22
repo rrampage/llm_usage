@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -123,5 +124,18 @@ func TestCodexHarnessLoadsFilesThroughWorkerPool(t *testing.T) {
 	stats := ctx.Stats["codex"]
 	if stats.Files != 2 || stats.Lines != 2 || stats.Emitted != 2 || stats.Deduplicated != 0 {
 		t.Fatalf("stats = %#v, want two parsed and emitted files", stats)
+	}
+}
+
+func TestStringScanAcrossWordBoundaries(t *testing.T) {
+	for offset := 0; offset < 16; offset++ {
+		for b := 0; b < 256; b++ {
+			raw := []byte(`"` + strings.Repeat("x", offset) + string([]byte{byte(b)}) + `n0123456789"`)
+			s := codexJSONScanner{data: raw}
+			_, err := s.readStringRaw()
+			if got, want := err == nil && s.pos == len(raw), json.Valid(raw); got != want {
+				t.Fatalf("string %q: got valid=%v, want %v", raw, got, want)
+			}
+		}
 	}
 }

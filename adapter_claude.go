@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -137,76 +139,9 @@ func (claudeHarness) Load(ctx *LoadContext, roots []string, emit func(Event) err
 		if err != nil {
 			return err
 		}
-		for _, path := range files {
-			stats.Files++
-			projectFromPath := claudeProject(root, path)
-			err := forEachLine(path, func(line []byte, lineNo int) error {
-				stats.Lines++
-				if !bytes.Contains(line, []byte(`"usage"`)) || !bytes.Contains(line, []byte(`"message"`)) {
-					return nil
-				}
-				var row claudeLine
-				if err := json.Unmarshal(line, &row); err != nil {
-					return reportMalformed(ctx, "claude", path, lineNo, err)
-				}
-				if row.Message == nil || row.Message.Usage == nil {
-					stats.Skipped++
-					return nil
-				}
-				t, ok := parseTimestamp(row.Timestamp)
-				if !ok {
-					stats.Skipped++
-					return nil
-				}
-				session := row.SessionID
-				if session == "" {
-					session = claudeSession(root, path)
-				}
-				project := projectFromPath
-				if row.CWD != "" {
-					project = row.CWD
-				}
-				u := row.Message.Usage
-				e := Event{
-					Harness: "claude", Session: session, Project: project,
-					Model: row.Message.Model, Timestamp: t,
-					Input: uint64(u.Input), Output: uint64(u.Output),
-					CacheRead: uint64(u.CacheRead), CacheWrite: uint64(u.CacheCreate),
-					InputIncludesCache: false,
-				}
-				e.Total = saturatingSum(e.Input, e.Output, e.CacheRead, e.CacheWrite)
-				if row.CostUSD != nil {
-					e.Cost, e.CostKnown = float64(*row.CostUSD), true
-				}
-				if e.Total > 0 {
-					push(claudeCandidate{event: e, messageID: row.Message.ID, requestID: row.RequestID, sidechain: row.IsSidechain, timestamp: t})
-				}
-
-				// Advisor iterations are separate billable model calls. Give each
-				// iteration a synthetic message ID so streaming copies dedupe too.
-				for i, it := range u.Iterations {
-					if it.Type != "advisor_message" || it.Model == "" {
-						continue
-					}
-					a := Event{
-						Harness: "claude", Session: session, Project: project, Model: it.Model,
-						Timestamp: t, Input: uint64(it.Input), Output: uint64(it.Output),
-						CacheRead: uint64(it.CacheRead), CacheWrite: uint64(it.CacheCreate),
-						InputIncludesCache: false,
-					}
-					a.Total = saturatingSum(a.Input, a.Output, a.CacheRead, a.CacheWrite)
-					if a.Total == 0 {
-						continue
-					}
-					msgID := row.Message.ID
-					if msgID != "" {
-						msgID = fmt.Sprintf("%s:advisor:%d", msgID, i)
-					}
-					push(claudeCandidate{event: a, messageID: msgID, requestID: row.RequestID, sidechain: row.IsSidechain, timestamp: t})
-				}
-				return nil
-			})
-			if err != nil {
+		// Bound the amount of pending work even for very large histories.
+		for batch := range slices.Chunk(files, 64) {
+			if err := loadClaudeBatch(ctx, root, batch, push); err != nil {
 				return err
 			}
 		}
@@ -219,6 +154,136 @@ func (claudeHarness) Load(ctx *LoadContext, roots []string, emit func(Event) err
 		stats.Emitted++
 	}
 	return nil
+}
+
+type claudeDiagnostic struct {
+	line int
+	err  error
+}
+
+type claudeFileResult struct {
+	stats       ParseStats
+	candidates  []claudeCandidate
+	diagnostics []claudeDiagnostic
+	err         error
+}
+
+func loadClaudeBatch(ctx *LoadContext, root string, files []string, push func(claudeCandidate)) error {
+	results := make([]claudeFileResult, len(files))
+	jobs := make(chan int, len(files))
+	for i := range files {
+		jobs <- i
+	}
+	close(jobs)
+	var workers sync.WaitGroup
+	for range min(len(files), runtime.GOMAXPROCS(0), 8) {
+		workers.Go(func() {
+			for i := range jobs {
+				parseClaudeFile(ctx, root, files[i], &results[i])
+			}
+		})
+	}
+	workers.Wait()
+
+	// Merge in discovery order. Equal totals keep the first snapshot,
+	// and malformed-line diagnostics must also follow the original order.
+	stats := ctx.stat("claude")
+	for i, r := range results {
+		stats.Files++
+		stats.Lines += r.stats.Lines
+		stats.Skipped += r.stats.Skipped
+		for _, c := range r.candidates {
+			push(c)
+		}
+		for _, d := range r.diagnostics {
+			if err := reportMalformed(ctx, "claude", files[i], d.line, d.err); err != nil {
+				return err
+			}
+		}
+		stats.Malformed += r.stats.Malformed - len(r.diagnostics)
+		if r.err != nil {
+			return r.err
+		}
+	}
+	return nil
+}
+
+func parseClaudeFile(ctx *LoadContext, root, path string, result *claudeFileResult) {
+	projectFromPath := claudeProject(root, path)
+	var scratch []byte
+	result.err = forEachLine(path, func(line []byte, lineNo int) error {
+		result.stats.Lines++
+		if !bytes.Contains(line, []byte(`"usage"`)) || !bytes.Contains(line, []byte(`"message"`)) {
+			return nil
+		}
+		var row claudeLine
+		if err := parseClaudeLine(line, &scratch, &row); err != nil {
+			result.stats.Malformed++
+			if ctx.Strict || ctx.Verbose && len(result.diagnostics) < maxMalformedDiagnostics {
+				result.diagnostics = append(result.diagnostics, claudeDiagnostic{lineNo, err})
+			}
+			if ctx.Strict {
+				return err
+			}
+			return nil
+		}
+		if row.Message == nil || row.Message.Usage == nil {
+			result.stats.Skipped++
+			return nil
+		}
+		t, ok := parseTimestamp(row.Timestamp)
+		if !ok {
+			result.stats.Skipped++
+			return nil
+		}
+		session := row.SessionID
+		if session == "" {
+			session = claudeSession(root, path)
+		}
+		project := projectFromPath
+		if row.CWD != "" {
+			project = row.CWD
+		}
+		u := row.Message.Usage
+		e := Event{
+			Harness: "claude", Session: session, Project: project,
+			Model: row.Message.Model, Timestamp: t,
+			Input: uint64(u.Input), Output: uint64(u.Output),
+			CacheRead: uint64(u.CacheRead), CacheWrite: uint64(u.CacheCreate),
+			InputIncludesCache: false,
+		}
+		e.Total = saturatingSum(e.Input, e.Output, e.CacheRead, e.CacheWrite)
+		if row.CostUSD != nil {
+			e.Cost, e.CostKnown = float64(*row.CostUSD), true
+		}
+		if e.Total > 0 {
+			result.candidates = append(result.candidates, claudeCandidate{event: e, messageID: row.Message.ID, requestID: row.RequestID, sidechain: row.IsSidechain, timestamp: t})
+		}
+
+		// Advisor iterations are separate billable model calls. Give each
+		// iteration a synthetic message ID so streaming copies dedupe too.
+		for i, it := range u.Iterations {
+			if it.Type != "advisor_message" || it.Model == "" {
+				continue
+			}
+			a := Event{
+				Harness: "claude", Session: session, Project: project, Model: it.Model,
+				Timestamp: t, Input: uint64(it.Input), Output: uint64(it.Output),
+				CacheRead: uint64(it.CacheRead), CacheWrite: uint64(it.CacheCreate),
+				InputIncludesCache: false,
+			}
+			a.Total = saturatingSum(a.Input, a.Output, a.CacheRead, a.CacheWrite)
+			if a.Total == 0 {
+				continue
+			}
+			msgID := row.Message.ID
+			if msgID != "" {
+				msgID = fmt.Sprintf("%s:advisor:%d", msgID, i)
+			}
+			result.candidates = append(result.candidates, claudeCandidate{event: a, messageID: msgID, requestID: row.RequestID, sidechain: row.IsSidechain, timestamp: t})
+		}
+		return nil
+	})
 }
 
 func claudeLogicalKey(session, messageID, requestID string) string {
