@@ -4,7 +4,7 @@ Normal reporting does not make network requests. The only network-capable produc
 
 ## Build
 
-The module targets **Go 1.26** and uses `modernc.org/sqlite`, a pure-Go, CGO-free SQLite driver, for harnesses whose authoritative history is stored in
+The module targets **Go 1.27** and uses `modernc.org/sqlite`, a pure-Go, CGO-free SQLite driver, for harnesses whose authoritative history is stored in
 SQLite.
 
 ```sh
